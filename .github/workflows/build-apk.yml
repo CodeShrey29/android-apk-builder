@@ -123,3 +123,12 @@ jobs:
           path: build-apks/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload extracted source projects for repair
+        if: always() && steps.projects.outputs.has_projects == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: orbit360-extracted-source
+          path: extracted/
+          if-no-files-found: error
+          retention-days: 3
