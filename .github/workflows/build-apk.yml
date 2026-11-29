@@ -2,7 +2,7 @@ name: Build Orbit 360 APKs
 
 on:
   push:
-    branches: [main]
+    branches: [main, orbit360/feature-implementation]
   workflow_dispatch:
 
 permissions:
