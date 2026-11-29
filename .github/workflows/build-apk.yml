@@ -80,6 +80,17 @@ jobs:
             echo "has_projects=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Apply Orbit360 implementation patch
+        if: steps.projects.outputs.has_projects == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base64 -d orbit360-implementation.patch.gz.b64 | gzip -dc > /tmp/orbit360.patch
+          awk 'BEGIN { s=0 } /^--- a\/stitcher\// { s=1 } !s { print }' /tmp/orbit360.patch > /tmp/orbit360-client.patch
+          awk 'BEGIN { s=0 } /^--- a\/stitcher\// { s=1 } s { print }' /tmp/orbit360.patch > /tmp/orbit360-processing.patch
+          patch --batch --forward -p1 -d extracted/Orbit360_Client_Best_Source < /tmp/orbit360-client.patch
+          patch --batch --forward -p1 -d extracted/Orbit360_Stitcher_Best_Source < /tmp/orbit360-processing.patch
+
       - name: Build each uploaded Android project
         if: steps.projects.outputs.has_projects == 'true'
         shell: bash
