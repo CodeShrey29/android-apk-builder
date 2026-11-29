@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Orbit 360 APKs
 
 on:
   push:
@@ -11,6 +11,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,90 +24,102 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK and CMake
+      - name: Install Android SDK, NDK and CMake
+        shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "ndk;27.2.12479018" "cmake;3.22.1"
+          set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "Android sdkmanager not found under $ANDROID_HOME"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Prepare uploaded source files and ZIP projects
-        id: prepare
+      - name: Extract and inspect uploaded projects
+        id: projects
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build-input app/src/main/cpp/user
+          mkdir -p extracted
+          shopt -s nullglob
+          archives=( *.zip incoming/*.zip )
+          if (( ${#archives[@]} == 0 )); then
+            echo "No ZIPs found. Looking for the template project."
+          fi
 
-          BUILD_ROOT="$GITHUB_WORKSPACE"
-          FOUND_ANDROID_PROJECT="false"
-
-          # ZIPs may be placed in the repository root or in incoming/.
-          mapfile -t ARCHIVES < <(find . -maxdepth 3 -type f -iname '*.zip' ! -path './.git/*' ! -path './build-input/*' | sort)
-
-          for archive in "${ARCHIVES[@]}"; do
-            name="$(basename "${archive%.*}")"
-            destination="$GITHUB_WORKSPACE/build-input/$name"
-            mkdir -p "$destination"
-            echo "Extracting $archive"
-            unzip -oq "$archive" -d "$destination"
-
-            # If the ZIP contains a complete Android/Gradle project, build that project.
-            settings_file="$(find "$destination" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit || true)"
-            if [[ -n "$settings_file" && "$FOUND_ANDROID_PROJECT" == "false" ]]; then
-              BUILD_ROOT="$(dirname "$settings_file")"
-              FOUND_ANDROID_PROJECT="true"
-              echo "Found complete Android project at: $BUILD_ROOT"
-            else
-              # Otherwise treat the archive as source input and merge it into the template.
-              cp -a "$destination/." app/src/main/cpp/user/
-            fi
+          for archive in "${archives[@]}"; do
+            name="$(basename "${archive%.zip}")"
+            dest="$GITHUB_WORKSPACE/extracted/$name"
+            mkdir -p "$dest"
+            echo "::group::Archive contents: $archive"
+            unzip -l "$archive" | tail -n +4 | head -n -2
+            echo "::endgroup::"
+            unzip -oq "$archive" -d "$dest"
           done
 
-          # Also accept loose source files uploaded directly into incoming/.
-          if [[ -d incoming ]]; then
-            while IFS= read -r -d '' file; do
-              rel="${file#incoming/}"
-              mkdir -p "app/src/main/cpp/user/$(dirname "$rel")"
-              cp "$file" "app/src/main/cpp/user/$rel"
-            done < <(find incoming -type f ! -iname '*.zip' -print0)
+          mapfile -t gradle_files < <(find extracted -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print | sort)
+          if (( ${#gradle_files[@]} > 0 )); then
+            echo "Found ${#gradle_files[@]} Gradle project(s):"
+            for f in "${gradle_files[@]}"; do
+              echo " - $(dirname "$f")"
+            done
+            echo "has_projects=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No complete Gradle projects found in ZIP archives."
+            echo "has_projects=false" >> "$GITHUB_OUTPUT"
           fi
 
-          # Also accept loose C/C++ files placed in the repository root.
-          while IFS= read -r -d '' file; do
-            cp "$file" app/src/main/cpp/user/
-          done < <(find . -maxdepth 1 -type f \( -iname '*.c' -o -iname '*.cc' -o -iname '*.cpp' -o -iname '*.cxx' -o -iname '*.h' -o -iname '*.hpp' -o -iname '*.hh' -o -iname '*.hxx' \) -print0)
-
-          echo "build_root=$BUILD_ROOT" >> "$GITHUB_OUTPUT"
-          echo "Using build root: $BUILD_ROOT"
-
-      - name: Build Debug APK
-        working-directory: ${{ steps.prepare.outputs.build_root }}
-        run: gradle --no-daemon assembleDebug
-
-      - name: Locate APK
-        id: apk
+      - name: Build each uploaded Android project
+        if: steps.projects.outputs.has_projects == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          ROOT="${{ steps.prepare.outputs.build_root }}"
-          APK="$(find "$ROOT" -type f -path '*/build/outputs/apk/*/*.apk' -print -quit)"
-          if [[ -z "$APK" ]]; then
-            echo "No APK was produced. Check the Gradle build log."
-            exit 1
-          fi
-          echo "path=$APK" >> "$GITHUB_OUTPUT"
-          echo "Built APK: $APK"
+          mkdir -p build-apks
+          count=0
+          while IFS= read -r settings; do
+            project="$(dirname "$settings")"
+            count=$((count + 1))
+            echo "::group::Building project $count: $project"
+            gradle --no-daemon -p "$project" assembleDebug
+            mapfile -t apks < <(find "$project" -type f -path '*/build/outputs/apk/*/*.apk' -print | sort)
+            if (( ${#apks[@]} == 0 )); then
+              echo "Build completed but no APK found in $project"
+              exit 1
+            fi
+            for apk in "${apks[@]}"; do
+              base="$(basename "$apk")"
+              parent="$(basename "$project")"
+              cp "$apk" "build-apks/${parent}-${base}"
+              echo "Saved build-apks/${parent}-${base}"
+            done
+            echo "::endgroup::"
+          done < <(find extracted -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print | sort)
 
-      - name: Upload APK artifact
+      - name: Build template APK when no Android project ZIP was supplied
+        if: steps.projects.outputs.has_projects == 'false'
+        run: gradle --no-daemon assembleDebug
+
+      - name: Collect template APK
+        if: steps.projects.outputs.has_projects == 'false'
+        run: |
+          mkdir -p build-apks
+          cp app/build/outputs/apk/debug/app-debug.apk build-apks/template-app-debug.apk
+
+      - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: android-debug-apk
-          path: ${{ steps.apk.outputs.path }}
+          name: orbit360-apks
+          path: build-apks/*.apk
           if-no-files-found: error
           retention-days: 14
